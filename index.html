@@ -3945,6 +3945,189 @@ function joeRows(g, names){
                amount: r.total, image: names[r.id] };
     });
 }
+
+/* ---- Joe's receipt pages -------------------------------------------------
+   A line-for-line port of make-joe-pages.ps1 (the PowerShell + Edge script
+   that made p1-3 and p4), so the pages come out the same from any session
+   without needing Windows. Lays receipt scans onto Letter pages: as many per
+   page as stay readable (up to 4), each with a label naming its number,
+   division, vendor, date and amount.
+
+   rows: joeRows() output, each with two more fields the caller fills in:
+     aspect  photo width / height, from the JPEG's own pixel size (jpegSize;
+             EXIF rotation ignored, exactly as System.Drawing did)
+     src     what the <img> should load (a file:// URL, data: URL, ...)
+   Returns { html, map: {num: page}, counts: [receipts per page], first, last }.
+   The html is printed to PDF as-is (Letter, no header/footer, no backgrounds). */
+var JOE = { W: 7.7, MAXH: 8.2, GAP: 0.18, MINLONG: 4.25, MAXPER: 4, MINCELL: 1.5, LABELH: 0.95, ROWGAP: 0.15 };
+
+/* Pixel size straight from a JPEG's SOF header (ignores EXIF orientation). */
+function jpegSize(bytes){
+  var b = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if(b[0] !== 0xFF || b[1] !== 0xD8) return null;
+  var i = 2;
+  while(i + 9 < b.length){
+    if(b[i] !== 0xFF){ i++; continue; }
+    var m = b[i+1];
+    if(m === 0xFF){ i++; continue; }
+    if(m === 0xD8 || m === 0x01 || (m >= 0xD0 && m <= 0xD7)){ i += 2; continue; }
+    var len = (b[i+2] << 8) | b[i+3];
+    if(m >= 0xC0 && m <= 0xCF && m !== 0xC4 && m !== 0xC8 && m !== 0xCC){
+      return { height: (b[i+5] << 8) | b[i+6], width: (b[i+7] << 8) | b[i+8] };
+    }
+    i += 2 + len;
+  }
+  return null;
+}
+
+/* .NET Math.Round(x, 3): scale, round half to even, unscale. */
+function joeRound3(x){
+  var v = x * 1000, f = Math.floor(v), d = v - f;
+  var r = d > 0.5 ? f + 1 : d < 0.5 ? f : (f % 2 === 0 ? f : f + 1);
+  return r / 1000;
+}
+/* [System.Net.WebUtility]::HtmlEncode */
+function joeEsc(s){
+  s = s == null ? "" : String(s);
+  var out = "";
+  for(var i = 0; i < s.length; i++){
+    var c = s.charCodeAt(i), ch = s.charAt(i);
+    if(ch === "<") out += "&lt;";
+    else if(ch === ">") out += "&gt;";
+    else if(ch === "\"") out += "&quot;";
+    else if(ch === "'") out += "&#39;";
+    else if(ch === "&") out += "&amp;";
+    else if(c >= 160 && c < 256) out += "&#" + c + ";";
+    else if(c >= 0xD800 && c <= 0xDBFF && i + 1 < s.length){
+      var lo = s.charCodeAt(i + 1);
+      if(lo >= 0xDC00 && lo <= 0xDFFF){ out += "&#" + (((c - 0xD800) << 10) + (lo - 0xDC00) + 0x10000) + ";"; i++; }
+      else out += ch;
+    }
+    else out += ch;
+  }
+  return out;
+}
+/* '$' + ('{0:N2}' -f v): refunds come out "$-23.12", same as p4/p5. */
+function joeMoney(v){
+  var n = Number(Number(v).toPrecision(15));
+  return "$" + n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+}
+/* yyyy-MM-dd -> MM/dd/yy */
+function joeMdy(d){
+  var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(d || ""));
+  if(!m) throw new Error("Receipt date is not yyyy-mm-dd: " + d);
+  return m[2] + "/" + m[3] + "/" + m[1].slice(2);
+}
+/* Tallest row height at which every cell (receipt width, or the label's
+   minimum width if wider) fits across the page. */
+function joeRowHeight(items, cap){
+  if(cap === undefined) cap = JOE.MAXH;
+  var avail = JOE.W - JOE.GAP * (items.length - 1);
+  var rh = cap;
+  for(var n = 0; n < 6; n++){
+    var fixed = 0, sum = 0;
+    items.forEach(function(it){ if(rh * it.aspect < JOE.MINCELL) fixed += JOE.MINCELL; else sum += it.aspect; });
+    if(sum === 0) break;
+    var next = Math.min(cap, (avail - fixed) / sum);
+    if(Math.abs(next - rh) < 0.001){ rh = next; break; }
+    rh = next;
+  }
+  if(rh <= 0) rh = 0.5;
+  return rh;
+}
+/* Smallest "long side" on a row at height rh. */
+function joeMinLong(items, rh){
+  var m = 99;
+  items.forEach(function(it){ m = Math.min(m, Math.max(rh, rh * it.aspect)); });
+  return m;
+}
+/* One row, or two stacked rows (a second row costs one more label's height). */
+function joeLayout(items){
+  var best = null, bestScore = -1;
+  var h1 = joeRowHeight(items);
+  var s = joeMinLong(items, h1);
+  if(s >= JOE.MINLONG){ best = { rows: [items], hs: [h1] }; bestScore = s; }
+  for(var cut = 1; cut < items.length; cut++){
+    var a = items.slice(0, cut), b = items.slice(cut);
+    var ha = joeRowHeight(a), hb = joeRowHeight(b);
+    var budget = JOE.MAXH - JOE.LABELH - JOE.ROWGAP;
+    if(ha + hb > budget){ var k = budget / (ha + hb); ha *= k; hb *= k; }
+    s = Math.min(joeMinLong(a, ha), joeMinLong(b, hb));
+    if(s >= JOE.MINLONG && s > bestScore){ best = { rows: [a, b], hs: [ha, hb] }; bestScore = s; }
+  }
+  return best;
+}
+function joePagesHtml(rows, firstPage, footer){
+  if(!rows.length) throw new Error("No receipts for Joe's pages");
+  rows.forEach(function(r){
+    if(!(r.aspect > 0)) throw new Error("Missing photo size for " + r.num);
+    if(!r.src) throw new Error("Missing photo for " + r.num);
+  });
+  firstPage = firstPage || 1; footer = footer || "";
+  var pages = [], i = 0;
+  while(i < rows.length){
+    var take = 1, lay = null;
+    for(var k = Math.min(JOE.MAXPER, rows.length - i); k >= 2; k--){
+      lay = joeLayout(rows.slice(i, i + k));
+      if(lay){ take = k; break; }
+    }
+    if(!lay){ var one = [rows[i]]; lay = { rows: [one], hs: [joeRowHeight(one)] }; }
+    pages.push(lay);
+    i += take;
+  }
+  var job = rows[0].job;
+  var h = [];
+  h.push('<!doctype html><html><head><meta charset="utf-8"><title>' + joeEsc(job) + ' Receipts</title><style>\n' +
+    '@page { size: letter; margin: 0.4in; }\n' +
+    '* { box-sizing: border-box; }\n' +
+    "body { margin: 0; font-family: 'Segoe UI', Arial, sans-serif; color: #111; }\n" +
+    '.page { height: 10.15in; display: flex; flex-direction: column; page-break-after: always; }\n' +
+    '.page:last-child { page-break-after: auto; }\n' +
+    '.head { display: flex; justify-content: space-between; align-items: baseline;\n' +
+    '        border-bottom: 2px solid #111; padding-bottom: 4px; margin-bottom: 10px; }\n' +
+    '.head .job { font-size: 15pt; font-weight: 700; }\n' +
+    '.head .pg { font-size: 11pt; font-weight: 600; }\n' +
+    '.rows { flex: 1; display: flex; flex-direction: column; gap: ' + JOE.ROWGAP + 'in; }\n' +
+    '.row { display: flex; gap: ' + JOE.GAP + 'in; align-items: flex-start; flex: none; }\n' +
+    '.cell { display: flex; flex-direction: column; align-items: center; flex: none; }\n' +
+    '.cell .lab { align-self: stretch; }\n' +
+    '.lab { border: 1px solid #999; border-bottom: none; padding: 3px 5px; font-size: 7.5pt; line-height: 1.25; background: #f3f3f3; }\n' +
+    '.lab .num { font-size: 10pt; font-weight: 700; }\n' +
+    '.lab .div { font-weight: 600; }\n' +
+    '.lab .bought { font-weight: 600; color: #0b3d91; }\n' +
+    '.cell img { display: block; border: 1px solid #999; }\n' +
+    '.foot { font-size: 7.5pt; color: #555; border-top: 1px solid #bbb; padding-top: 3px; display: flex; justify-content: space-between; }\n' +
+    '</style></head><body>\n');
+  var map = {}, counts = [], p = firstPage;
+  pages.forEach(function(lay){
+    var all = [].concat.apply([], lay.rows);
+    var range = all.length > 1 ? joeEsc(all[0].num) + " &ndash; " + joeEsc(all[all.length - 1].num) : joeEsc(all[0].num);
+    h.push("<div class='page'><div class='head'><span class='job'>" + joeEsc(job) + "</span><span class='pg'>Page " + p + " &nbsp;&middot;&nbsp; " + range + "</span></div><div class='rows'>");
+    lay.rows.forEach(function(row, ri){
+      var rh = lay.hs[ri];
+      h.push("<div class='row'>");
+      row.forEach(function(r){
+        var iw = joeRound3(rh * r.aspect);
+        var cw = Math.max(iw, JOE.MINCELL);
+        h.push("<div class='cell' style='width:" + cw + "in'><div class='lab'>" +
+          "<div class='num'>" + joeEsc(r.num) + " &nbsp;&middot;&nbsp; Page " + p + "</div>" +
+          "<div class='div'>Div: " + joeEsc(r.division) + "</div>" +
+          (r.bought ? "<div class='bought'>Bought: " + joeEsc(r.bought) + "</div>" : "") +
+          "<div>" + joeEsc(r.vendor) + "</div>" +
+          "<div>" + joeMdy(r.date) + " &nbsp;&middot;&nbsp; <b>" + joeMoney(r.amount) + "</b></div>" +
+          "</div><img src='" + r.src + "' style='width:" + iw + "in;height:" + joeRound3(rh) + "in'></div>");
+        map[r.num] = p;
+      });
+      h.push("</div>");
+    });
+    h.push("</div><div class='foot'><span>Roberts &amp; Associates &nbsp;&middot;&nbsp; " + joeEsc(job) + " receipts</span><span>" + joeEsc(footer) + "</span></div></div>");
+    counts.push(all.length);
+    p++;
+  });
+  h.push("</body></html>");
+  return { html: h.join(""), map: map, counts: counts, first: firstPage, last: firstPage + pages.length - 1 };
+}
+
 function csvFor(g, names){
   if(g.jobId === "buildwrite") return buildExpenseLogCsv(g, names);
   return divisionsFor(g.jobId) ? buildJobCsv(g, names) : buildCsv(g);
